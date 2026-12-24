@@ -20,3 +20,7 @@ class ContractError(ULPFError):
 
 class SecurityError(ULPFError):
     pass
+
+
+class InvalidPayloadError(SecurityError):
+    """Invalid text rather than an exceeded capacity limit."""

@@ -3,7 +3,7 @@ services:
     build: .
     image: ulpf-sih2026:phase4
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       ULPF_DB_PATH: /data/ulpf.db
       ULPF_PLUGIN_DIR: /app/plugins
@@ -13,7 +13,9 @@ services:
       ULPF_MAX_BATCH_BYTES: "5242880"
     volumes:
       - ulpf_data:/data
+      - ulpf_plugins:/app/plugins
     restart: unless-stopped
 
 volumes:
   ulpf_data:
+  ulpf_plugins:

@@ -12,7 +12,7 @@ function toast(message, error=false) {
 }
 async function api(url, options={}) {
   const res = await fetch(url, {headers: {'Content-Type':'application/json', ...(options.headers || {})}, ...options});
-  if (!res.ok) { let detail = `${res.status} ${res.statusText}`; try { detail = (await res.json()).detail || detail; } catch (_) {} throw new Error(detail); }
+  if (!res.ok) { let detail = `${res.status} ${res.statusText}`; try { detail = (await res.json()).detail || detail; } catch (_) {} if (Array.isArray(detail)) detail = detail.map(x => `${(x.loc || []).join('.')}: ${x.msg}`).join('; '); throw new Error(detail); }
   return res.json();
 }
 function switchScreen(name) {
@@ -55,7 +55,7 @@ async function loadDataset(id, switchToIngest=true) {
   if (switchToIngest) switchScreen('ingestion');
   toast(`${d.label}: ${id} loaded`); return d;
 }
-document.querySelectorAll('[data-dataset]').forEach(btn => btn.addEventListener('click', () => loadDataset(btn.dataset.dataset)));
+document.querySelectorAll('[data-dataset]').forEach(btn => btn.addEventListener('click', () => loadDataset(btn.dataset.dataset).catch(e => toast(e.message, true))));
 document.querySelectorAll('.button[data-screen-jump]').forEach(btn => btn.addEventListener('click', () => switchScreen(btn.dataset.screenJump)));
 document.querySelectorAll('.vendor-source').forEach(btn => btn.addEventListener('click', () => {
   document.querySelectorAll('.vendor-source').forEach(item => {
@@ -76,18 +76,23 @@ function renderProcessResults(items) {
   el.className='result-list'; el.innerHTML = items.map((x,i)=>`<div class="result-item"><strong class="${x.status==='STORED'?'status-stored':'status-quarantined'}">${esc(x.status)}</strong><span>${esc(x.plugin_id || x.reason || 'unknown')}</span><code>${esc(x.event_id || x.raw_event_id)}</code>${x.event_id?`<button class="button small inspect-result" data-event="${esc(x.event_id)}">Inspect</button>`:'<span></span>'}</div>`).join('');
   document.querySelectorAll('.inspect-result').forEach(btn => btn.addEventListener('click', ()=>openInspector(btn.dataset.event)));
 }
+let processing = false;
 async function processPayloads(mode) {
+  if (processing) return;
   const text = $('ingest-text').value; if (!text.trim()) return toast('Paste or load log events first.', true);
+  processing = true;
+  $('process-paste').disabled = $('process-batch').disabled = true;
   try {
     let data;
     if (mode === 'paste') data = [await api('/api/v1/ingest/paste', {method:'POST', body:JSON.stringify({payload:text})})];
     else { const payloads = text.split(/\r?\n/).filter(x=>x.trim()); data = await api('/api/v1/ingest/batch', {method:'POST', body:JSON.stringify({payloads})}); }
     renderProcessResults(data); await loadOverview(); toast(`Processed ${data.length} event(s). Exact raw copies preserved.`);
   } catch (e) { toast(`Processing failed: ${e.message}`, true); }
+  finally { processing = false; $('process-paste').disabled = $('process-batch').disabled = false; }
 }
 $('process-paste').addEventListener('click', ()=>processPayloads('paste'));
 $('process-batch').addEventListener('click', ()=>processPayloads('batch'));
-$('file-input').addEventListener('change', async (e) => { const file=e.target.files[0]; if (!file) return; $('ingest-text').value = await file.text(); toast(`${file.name} loaded locally.`); });
+$('file-input').addEventListener('change', async (e) => { const file=e.target.files[0]; if (!file) return; try { const health=await api('/health'); if(file.size > health.security_limits.max_file_bytes) throw new Error('File exceeds configured size limit'); $('ingest-text').value = new TextDecoder('utf-8', {fatal:true, ignoreBOM:true}).decode(await file.arrayBuffer()); toast(`${file.name} loaded locally.`); } catch(e){ toast(e.message,true); } finally { e.target.value=''; } });
 
 function qs() {
   const params = new URLSearchParams();
@@ -97,9 +102,9 @@ function qs() {
 async function loadEvents() {
   try {
     const rows = await api(`/api/v1/events?${qs()}`); state.events = rows; $('event-count').textContent = `${rows.length} event${rows.length===1?'':'s'}`;
-    const body = $('events-body'); body.innerHTML = rows.map(e => `<tr data-event="${esc(e.event_id)}"><td>${esc(e['@timestamp'])}</td><td>${esc(e.observer?.vendor)}</td><td>${esc(e.observer?.product)}</td><td>${esc(e.source?.ip || '—')}</td><td>${esc(e.destination?.ip || '—')}</td><td>${esc(e.destination?.port ?? '—')}</td><td>${esc(e.network?.transport || '—')}</td><td><span class="action-pill ${e.event?.action==='DENY'?'deny':''}">${esc(e.event?.action || '—')}</span></td><td>${esc(e.event?.category || '—')}</td><td>${esc(e.provenance?.parser_version || '—')}</td><td>${esc(e._status || 'STORED')}</td></tr>`).join('');
+    const body = $('events-body'); body.innerHTML = rows.map(e => `<tr data-event="${esc(e.event_id)}" tabindex="0" aria-label="Inspect event ${esc(e.event_id)}"><td>${esc(e['@timestamp'])}</td><td>${esc(e.observer?.vendor)}</td><td>${esc(e.observer?.product)}</td><td>${esc(e.source?.ip || '—')}</td><td>${esc(e.destination?.ip || '—')}</td><td>${esc(e.destination?.port ?? '—')}</td><td>${esc(e.network?.transport || '—')}</td><td><span class="action-pill ${e.event?.action==='DENY'?'deny':''}">${esc(e.event?.action || '—')}</span></td><td>${esc(e.event?.category || '—')}</td><td>${esc(e.provenance?.parser_version || '—')}</td><td>${esc(e._status || 'STORED')}</td></tr>`).join('');
     $('events-empty').style.display = rows.length ? 'none' : 'block';
-    body.querySelectorAll('tr').forEach(tr => tr.addEventListener('click', () => openInspector(tr.dataset.event)));
+    body.querySelectorAll('tr[data-event]').forEach(tr => { tr.addEventListener('click', () => openInspector(tr.dataset.event)); tr.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openInspector(tr.dataset.event); } }); });
   } catch (e) { toast(`Explorer failed: ${e.message}`, true); }
 }
 $('apply-filters').addEventListener('click', loadEvents);
@@ -111,7 +116,7 @@ async function openInspector(eventId) {
     $('inspect-title').textContent = `${d.normalized.observer?.vendor || 'Unknown'} ${d.normalized.event?.action || ''} event`;
     $('inspect-subtitle').textContent = `${d.normalized.provenance?.parser_id} ${d.normalized.provenance?.parser_version} · mapping ${d.normalized.provenance?.mapping_version}`;
     $('inspect-event-id').textContent = `event_id: ${d.event_id}`; $('inspect-raw-id').textContent = `raw_event_id: ${d.raw_event_id}`;
-    $('raw-hash').textContent = `SHA-256 ${d.raw.sha256.slice(0,12)}…`; $('parsed-plugin').textContent = `parser ${d.plugin_id}`; $('validation-status').textContent = `validation ${d.validation.status}`;
+    $('raw-hash').textContent = `SHA-256 ${d.raw.sha256.slice(0,12)}… · ${d.raw.integrity_ok ? 'MATCH' : 'MISMATCH'}`; $('parsed-plugin').textContent = `parser ${d.plugin_id}`; $('validation-status').textContent = `validation ${d.validation.status}`;
     $('raw-view').textContent = d.raw.payload; $('parsed-view').textContent = pretty(d.parsed); $('normalized-view').textContent = pretty(d.normalized); $('extensions-view').textContent = pretty(d.extensions || {});
     const trace = d.field_trace || {}; $('trace-body').innerHTML = Object.entries(trace).map(([target,v]) => `<tr><td>${esc(target)}</td><td>${esc(Array.isArray(v.source_field)?v.source_field.join(', '):(v.source_field || (v.default?'default':'—')))}</td><td>${esc(v.transform || v.cast || (v.default?'default':'—'))}</td></tr>`).join('') || '<tr><td colspan="3">No trace entries.</td></tr>';
     switchScreen('inspector');
@@ -191,7 +196,7 @@ function addMappingRow(source='', value='', target='', liveLookup=false) {
   }
   $('mapping-body').appendChild(tr);
 }
-function collectMappings() { const out={}; document.querySelectorAll('#mapping-body tr').forEach(tr=>{const s=tr.querySelector('.map-source').value.trim(); const t=tr.querySelector('.map-target').value.trim(); if(s&&t) out[s]=t;}); return out; }
+function collectMappings() { const out=Object.create(null); document.querySelectorAll('#mapping-body tr').forEach(tr=>{const s=tr.querySelector('.map-source').value.trim(); const t=tr.querySelector('.map-target').value.trim(); if(s&&t) out[s]=t;}); return out; }
 async function analyzeUnknown() {
   const payload=$('unknown-payload').value; if(!payload.trim()) return toast('Paste or load an unknown payload.',true);
   try {
@@ -215,7 +220,7 @@ async function runPreview(save=false) {
   const body={payload,mappings:collectMappings(),vendor:$('draft-vendor').value.trim()||'Unknown',product:$('draft-product').value.trim()||'Unknown',plugin_id:$('draft-plugin').value.trim()||'draft_plugin'};
   try {
     if(save){const d=await api('/api/v1/onboarding/drafts',{method:'POST',body:JSON.stringify(body)}); toast(`Draft ${d.draft_id} saved. Auto-activated: ${d.auto_activated}.`); await loadUnknownState(); return;}
-    const d=await api('/api/v1/onboarding/preview',{method:'POST',body:JSON.stringify(body)}); $('preview-json').textContent=pretty(d.normalized_preview); const ok=d.validation.ready_for_plugin_review; $('preview-status').textContent=ok?'Ready for review':'Needs mapping'; $('preview-status').className=`badge ${ok?'':'warning'}`; if(d.validation.missing_recommended_fields.length) toast(`Preview: missing ${d.validation.missing_recommended_fields.join(', ')}`); else toast('Preview generated. Draft still requires human review.');
+    const d=await api('/api/v1/onboarding/preview',{method:'POST',body:JSON.stringify(body)}); $('preview-json').textContent=pretty(d.normalized_preview); const ok=d.validation.ready_for_plugin_review; $('preview-status').textContent=ok?'Ready for review':'Needs mapping'; $('preview-status').className=`badge ${ok?'':'warning'}`; if(d.validation.missing_recommended_fields.length) toast(`Preview: missing ${d.validation.missing_recommended_fields.join(', ')}`); else if(d.validation.warnings.length) toast(d.validation.warnings.join('; '), true); else toast('Preview generated. Draft still requires human review.');
   } catch(e){toast(`Preview failed: ${e.message}`,true);}
 }
 $('load-unknown').addEventListener('click',async()=>{try{const d=await loadDataset('unknown',false);$('unknown-payload').value=d.events[0]||d.payload;analyzeUnknown();}catch(e){toast(e.message,true);}});
@@ -263,13 +268,15 @@ $('draft-test-btn').addEventListener('click', async () => {
   try {
     const body = { payload, detection_rules: currentDetectionRules() };
     const d = await api(`/api/v1/onboarding/drafts/${draft.draft_id}/test`, {method:'POST', body: JSON.stringify(body)});
-    const verdict = d.detection.matched ? 'MATCH — this log would be recognized' : 'NO MATCH — detection rules need adjusting';
-    $('draft-test-result').textContent = `${verdict}\n\n${pretty(d.normalized_preview)}`;
+    const verdict = !d.detection.matched ? 'NO MATCH — detection rules need adjusting' : d.validation.ready_for_plugin_review ? 'MATCH — mapping also valid' : 'MATCH — mapping needs correction';
+    $('draft-test-result').textContent = `${verdict}\n${(d.validation.warnings || []).join('\n')}\n\n${pretty(d.normalized_preview)}`;
   } catch (e) { toast(`Test failed: ${e.message}`, true); }
 });
 
 $('draft-register-btn').addEventListener('click', async () => {
   const draft = state.currentDraft; if (!draft) return;
+  if ($('draft-register-btn').disabled) return;
+  $('draft-register-btn').disabled = true;
   try {
     const body = { detection_rules: currentDetectionRules() };
     const d = await api(`/api/v1/onboarding/drafts/${draft.draft_id}/register`, {method:'POST', body: JSON.stringify(body)});
@@ -277,6 +284,7 @@ $('draft-register-btn').addEventListener('click', async () => {
     $('draft-review-panel').classList.add('hidden');
     loadRegistry(); loadDrafts(); loadOverview();
   } catch (e) { toast(`Register failed: ${e.message}`, true); }
+  finally { $('draft-register-btn').disabled = false; }
 });
 
 loadOverview();

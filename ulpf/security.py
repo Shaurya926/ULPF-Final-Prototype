@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import os
+import base64
+import binascii
+import hmac
 from dataclasses import dataclass
 from pathlib import Path
 
-from .errors import ContractError, SecurityError
+from starlette.responses import JSONResponse
+
+from .errors import ContractError, SecurityError, InvalidPayloadError
 
 
 def _env_int(name: str, default: int) -> int:
@@ -39,7 +44,12 @@ class SecurityLimits:
         )
 
     def validate_payload(self, payload: str) -> int:
-        size = len(payload.encode("utf-8"))
+        if not payload.strip():
+            raise InvalidPayloadError("event must contain non-whitespace text")
+        try:
+            size = len(payload.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise InvalidPayloadError("event must be valid UTF-8 text") from exc
         if size > self.max_event_bytes:
             raise SecurityError(f"event exceeds {self.max_event_bytes} byte limit")
         return size
@@ -76,3 +86,69 @@ def safe_plugin_child(root: Path, relative: str, *, max_bytes: int) -> Path:
     if resolved.stat().st_size > max_bytes:
         raise ContractError(f"plugin file too large: {relative}")
     return resolved
+
+
+class RequestGuard:
+    """Single-operator prototype guard and bounded request-body buffering.
+
+    Use HTTPS when password protection is enabled outside localhost.
+    """
+    def __init__(self, app, *, limits: SecurityLimits, username: str, password: str | None, require_auth: bool):
+        self.app = app
+        self.limits = limits
+        self.username = username
+        self.password = password
+        self.require_auth = require_auth
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        path = scope["path"]
+        headers = dict(scope.get("headers", []))
+        if path != "/health":
+            if self.require_auth and not self.password:
+                return await JSONResponse({"detail": "Set ULPF_OPERATOR_PASSWORD before hosted use"}, status_code=503)(scope, receive, send)
+            if self.password:
+                try:
+                    scheme, encoded = headers.get(b"authorization", b"").split(b" ", 1)
+                    credentials = base64.b64decode(encoded, validate=True) if scheme.lower() == b"basic" else b""
+                    allowed = hmac.compare_digest(credentials, f"{self.username}:{self.password}".encode())
+                except (ValueError, binascii.Error):
+                    allowed = False
+                if not allowed:
+                    return await JSONResponse({"detail": "Operator authentication required"}, status_code=401, headers={"WWW-Authenticate": 'Basic realm="ULPF", charset="UTF-8"'})(scope, receive, send)
+
+        if scope["method"] not in {"POST", "PATCH", "PUT"}:
+            return await self.app(scope, receive, send)
+        if headers.get(b"sec-fetch-site") == b"cross-site":
+            return await JSONResponse({"detail": "Cross-site writes are not permitted"}, status_code=403)(scope, receive, send)
+        # JSON escaping can expand UTF-8 bytes up to sixfold; bound wire size
+        # before FastAPI constructs the parsed request.
+        limit = self.limits.max_file_bytes if path == "/api/v1/ingest/file" else 6 * self.limits.max_batch_bytes + 1024 * 1024
+        try:
+            declared = int(headers.get(b"content-length", b"0"))
+        except ValueError:
+            return await JSONResponse({"detail": "Invalid Content-Length"}, status_code=400)(scope, receive, send)
+        if declared > limit:
+            return await JSONResponse({"detail": "Request body too large"}, status_code=413)(scope, receive, send)
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            if message["type"] != "http.request":
+                continue
+            chunk = message.get("body", b"")
+            if len(body) + len(chunk) > limit:
+                return await JSONResponse({"detail": "Request body too large"}, status_code=413)(scope, receive, send)
+            body.extend(chunk)
+            if not message.get("more_body", False):
+                break
+        delivered = False
+        async def replay():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
+            return await receive()
+        await self.app(scope, replay, send)

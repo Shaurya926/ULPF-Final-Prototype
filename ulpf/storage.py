@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -19,10 +20,16 @@ class SQLiteStore:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self):
         conn = sqlite3.connect(self.path)
         conn.row_factory = sqlite3.Row
-        return conn
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._connect() as conn:
@@ -57,6 +64,8 @@ class SQLiteStore:
                     created_at TEXT NOT NULL,
                     FOREIGN KEY(raw_event_id) REFERENCES raw_events(raw_event_id)
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_normalized_created ON normalized_events(created_at DESC, event_id DESC);
 
                 CREATE TABLE IF NOT EXISTS processing_metrics (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -145,7 +154,7 @@ class SQLiteStore:
                     _now(),
                 ),
             )
-        self.update_status(raw_event_id, "STORED")
+            conn.execute("UPDATE raw_events SET status=?, updated_at=? WHERE raw_event_id=?", ("STORED", _now(), raw_event_id))
 
     def quarantine(self, raw_event_id: str, reason: str, details: str | None = None) -> None:
         with self._connect() as conn:
@@ -153,7 +162,7 @@ class SQLiteStore:
                 "INSERT OR REPLACE INTO quarantine (raw_event_id,reason,details,created_at) VALUES (?,?,?,?)",
                 (raw_event_id, reason, details, _now()),
             )
-        self.update_status(raw_event_id, "QUARANTINED")
+            conn.execute("UPDATE raw_events SET status=?, updated_at=? WHERE raw_event_id=?", ("QUARANTINED", _now(), raw_event_id))
 
     def get_raw(self, raw_event_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -186,7 +195,11 @@ class SQLiteStore:
             "raw_event_id": row["raw_event_id"],
             "plugin_id": row["plugin_id"],
             "detection": json.loads(row["detection_json"]),
-            "raw": {"payload": row["payload"], "sha256": row["sha256"], "status": row["raw_status"]},
+            "raw": {"payload": row["payload"], "sha256": row["sha256"], "status": row["raw_status"],
+                    "integrity_ok": hashlib.sha256(row["payload"].encode("utf-8")).hexdigest() == row["sha256"]
+                    and normalized.get("raw", {}).get("sha256") == row["sha256"]
+                    and normalized.get("raw", {}).get("payload") == row["payload"]
+                    and normalized.get("raw", {}).get("event_id") == row["raw_event_id"]},
             "parsed": json.loads(row["parsed_json"]),
             "normalized": normalized,
             "validation": {"status": "PASS", "schema": "universal_event_v0.1"},
@@ -216,45 +229,41 @@ class SQLiteStore:
         plugin_id: str | None = None,
         search: str | None = None,
     ) -> list[dict[str, Any]]:
-        # The prototype keeps JSON intact for losslessness; filtering is intentionally
-        # performed in application code until a later indexed-store phase.
-        with self._connect() as conn:
-            rows = conn.execute(
-                """SELECT n.normalized_json, n.plugin_id, r.status
-                   FROM normalized_events n JOIN raw_events r ON r.raw_event_id=n.raw_event_id
-                   ORDER BY n.created_at DESC LIMIT 5000"""
-            ).fetchall()
-
+        # Stream candidates instead of silently excluding records older than 5000.
         def eq(value: Any, expected: str | None) -> bool:
             return expected is None or str(value or "").lower() == expected.lower()
 
         results: list[dict[str, Any]] = []
-        for row in rows:
-            event = json.loads(row["normalized_json"])
-            if not eq(event.get("event", {}).get("action"), action):
-                continue
-            if not eq(event.get("observer", {}).get("vendor"), vendor):
-                continue
-            if not eq(event.get("observer", {}).get("product"), product):
-                continue
-            if not eq(event.get("source", {}).get("ip"), source_ip):
-                continue
-            if not eq(event.get("destination", {}).get("ip"), destination_ip):
-                continue
-            if not eq(event.get("network", {}).get("transport"), protocol):
-                continue
-            if not eq(event.get("event", {}).get("category"), category):
-                continue
-            if plugin_id and row["plugin_id"].lower() != plugin_id.lower():
-                continue
-            if search:
-                haystack = json.dumps(event, sort_keys=True).lower()
-                if search.lower() not in haystack:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT n.normalized_json, n.plugin_id, r.status
+                   FROM normalized_events n JOIN raw_events r ON r.raw_event_id=n.raw_event_id
+                   ORDER BY n.created_at DESC, n.event_id DESC"""
+            )
+            for row in rows:
+                event = json.loads(row["normalized_json"])
+                if not eq(event.get("event", {}).get("action"), action):
                     continue
-            event["_status"] = row["status"]
-            results.append(event)
-            if len(results) >= limit:
-                break
+                if not eq(event.get("observer", {}).get("vendor"), vendor):
+                    continue
+                if not eq(event.get("observer", {}).get("product"), product):
+                    continue
+                if not eq(event.get("source", {}).get("ip"), source_ip):
+                    continue
+                if not eq(event.get("destination", {}).get("ip"), destination_ip):
+                    continue
+                if not eq(event.get("network", {}).get("transport"), protocol):
+                    continue
+                if not eq(event.get("event", {}).get("category"), category):
+                    continue
+                if plugin_id and row["plugin_id"].lower() != plugin_id.lower():
+                    continue
+                if search and search.lower() not in json.dumps(event, sort_keys=True).lower():
+                    continue
+                event["_status"] = row["status"]
+                results.append(event)
+                if len(results) >= limit:
+                    break
         return results
 
     def list_quarantine(self, limit: int = 100) -> list[dict[str, Any]]:

@@ -350,6 +350,8 @@ ULPF can be deployed on:
 
 The prototype may be hosted on **Vercel** for easier demonstration and accessibility.
 
+For the Minor Project hardening build and local run/test instructions, see [Minor Project–I engineering hardening](docs/MINOR_PROJECT_HARDENING.md). Vercel uses temporary SQLite storage, not durable production persistence. Set `ULPF_OPERATOR_PASSWORD` before exposing the hosted prototype, use HTTPS, and restrict it to synthetic data.
+
 However:
 
 > **Vercel is not a requirement of the ULPF architecture.**

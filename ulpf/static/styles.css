@@ -763,3 +763,7 @@ tbody tr:hover { background: rgba(89,230,178,.04); }
   #screen-overview .overview-hero { min-height: auto; padding: 30px 22px; }
   #screen-overview .metric-grid { gap: 14px; }
 }
+
+/* Keep keyboard focus visible and pending write controls distinguishable. */
+#events-body tr:focus-visible { outline: 2px solid #59e6b2; outline-offset: -2px; }
+button:disabled { opacity: .6; cursor: not-allowed; }

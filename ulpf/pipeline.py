@@ -27,7 +27,9 @@ class CoreEngine:
         detection_report: list[DetectionAttempt] | None = None
 
         try:
-            detection, detection_report = self.registry.detect_with_report(payload)
+            with self.registry.lock:
+                detection, detection_report = self.registry.detect_with_report(payload)
+                plugin = self.registry.resolve(detection.plugin_id) if detection else None
             if detection is None:
                 details = {
                     "message": "no deterministic plugin matched",
@@ -42,7 +44,6 @@ class CoreEngine:
                 )
             self.store.update_status(raw_id, "DETECTED")
 
-            plugin = self.registry.resolve(detection.plugin_id)
             parsed = plugin.parser(payload)
             if not isinstance(parsed, dict) or not parsed:
                 raise ValueError("parser returned no source fields")
