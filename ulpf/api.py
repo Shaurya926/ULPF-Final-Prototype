@@ -7,16 +7,18 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, JSONResponse
+from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
-from .errors import ContractError, SecurityError
-from .onboarding import analyze_payload, preview_mapping
+from .errors import ContractError, SecurityError, InvalidPayloadError
+from .onboarding import analyze_payload, preview_mapping, validate_configured_sample
 from .pipeline import CoreEngine
 from .registry import PluginRegistry, evaluate_detection_rules
 from .storage import SQLiteStore
-from .security import SecurityLimits
+from .security import SecurityLimits, RequestGuard
 
 
 class PasteRequest(BaseModel):
@@ -54,7 +56,7 @@ class DraftTestRequest(BaseModel):
 
 class DraftRegisterRequest(BaseModel):
     detection_rules: dict[str, Any] | None = None
-    fixtures: list[str] | None = None
+    fixtures: list[str] | None = Field(default=None, max_length=100)
 
 
 class OnboardingFixtureValidationRequest(BaseModel):
@@ -67,7 +69,7 @@ class OnboardingFixtureValidationRequest(BaseModel):
 
 class VersionCreateRequest(BaseModel):
     bump_type: str = Field(pattern=r"^(patch|minor|major)$")
-    release_notes: str = Field(default="")
+    release_notes: str = Field(default="", max_length=4000)
 
 
 def create_app(db_path: str | None = None, plugin_root: str | None = None) -> FastAPI:
@@ -88,6 +90,18 @@ def create_app(db_path: str | None = None, plugin_root: str | None = None) -> Fa
         version="1.0.0",
         description="Vendor-agnostic, lossless cyber-event translation layer — final SIH hackathon-ready prototype.",
     )
+    app.add_middleware(RequestGuard, limits=security_limits,
+                       username=os.getenv("ULPF_OPERATOR_USERNAME", "operator"),
+                       password=os.getenv("ULPF_OPERATOR_PASSWORD"),
+                       require_auth=bool(os.getenv("VERCEL")) or os.getenv("ULPF_REQUIRE_AUTH") == "1")
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        # Never echo raw log input (including malformed Unicode) in an error.
+        return JSONResponse(status_code=422, content={"detail": [
+            {"loc": list(error["loc"]), "msg": error["msg"], "type": error["type"]}
+            for error in exc.errors()
+        ]})
+
     app.state.store = store
     app.state.registry = registry
     app.state.engine = engine
@@ -249,7 +263,7 @@ def create_app(db_path: str | None = None, plugin_root: str | None = None) -> Fa
         try:
             security_limits.validate_batch(payloads)
         except SecurityError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
+            raise HTTPException(status_code=400 if isinstance(exc, InvalidPayloadError) else 413, detail=str(exc)) from exc
         started = time.perf_counter()
         results = engine.process_batch(payloads)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -273,15 +287,15 @@ def create_app(db_path: str | None = None, plugin_root: str | None = None) -> Fa
         try:
             security_limits.validate_file_bytes(body)
         except SecurityError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
+            raise HTTPException(status_code=400 if isinstance(exc, InvalidPayloadError) else 413, detail=str(exc)) from exc
         try:
             text = body.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise HTTPException(status_code=400, detail="file body must be UTF-8 text") from exc
         payloads = [line for line in text.splitlines() if line.strip()] if split_lines else [text]
-        if not payloads:
+        if not text.strip() or not payloads:
             raise HTTPException(status_code=400, detail="no log events found")
-        return [item.model_dump(mode="json") for item in _record("file", payloads)]
+        return [item.model_dump(mode="json") for item in await run_in_threadpool(_record, "file", payloads)]
 
     @app.get("/api/v1/demo/datasets")
     def demo_datasets() -> list[dict[str, str]]:
@@ -388,7 +402,7 @@ def create_app(db_path: str | None = None, plugin_root: str | None = None) -> Fa
         try:
             security_limits.validate_payload(body.payload)
         except SecurityError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
+            raise HTTPException(status_code=400 if isinstance(exc, InvalidPayloadError) else 413, detail=str(exc)) from exc
         return analyze_payload(body.payload)
 
     @app.post("/api/v1/onboarding/preview")
@@ -396,7 +410,7 @@ def create_app(db_path: str | None = None, plugin_root: str | None = None) -> Fa
         try:
             security_limits.validate_payload(body.payload)
         except SecurityError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
+            raise HTTPException(status_code=400 if isinstance(exc, InvalidPayloadError) else 413, detail=str(exc)) from exc
         return preview_mapping(
             payload=body.payload,
             mappings=body.mappings,
@@ -410,7 +424,7 @@ def create_app(db_path: str | None = None, plugin_root: str | None = None) -> Fa
         try:
             security_limits.validate_batch(body.payloads)
         except SecurityError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
+            raise HTTPException(status_code=400 if isinstance(exc, InvalidPayloadError) else 413, detail=str(exc)) from exc
         previews = [
             preview_mapping(
                 payload=payload, mappings=body.mappings, vendor=body.vendor,
@@ -434,7 +448,7 @@ def create_app(db_path: str | None = None, plugin_root: str | None = None) -> Fa
         try:
             security_limits.validate_payload(body.payload)
         except SecurityError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
+            raise HTTPException(status_code=400 if isinstance(exc, InvalidPayloadError) else 413, detail=str(exc)) from exc
         preview = preview_mapping(
             payload=body.payload,
             mappings=body.mappings,
@@ -476,6 +490,16 @@ def create_app(db_path: str | None = None, plugin_root: str | None = None) -> Fa
             raise HTTPException(status_code=404, detail="draft not found")
         return draft
 
+    def draft_detection(draft, submitted):
+        rules = submitted if submitted is not None else draft["analysis"].get("suggested_detection", {"rules": {}})
+        if not isinstance(rules.get("rules"), dict):
+            raise ContractError("detection.rules must be an object")
+        if set(rules["rules"]) - {"all_contains", "any_contains", "none_contains"}:
+            raise ContractError("onboarding accepts literal marker rules only; regex is restricted to trusted local plugins")
+        # Check structure/limits and confidence before any persistence.
+        evaluate_detection_rules(rules, "", plugin_id=draft["plugin_id"])
+        return rules
+
     @app.post("/api/v1/onboarding/drafts/{draft_id}/test")
     def test_onboarding_draft(draft_id: str, body: DraftTestRequest) -> dict[str, object]:
         draft = store.get_onboarding_draft(draft_id)
@@ -484,68 +508,63 @@ def create_app(db_path: str | None = None, plugin_root: str | None = None) -> Fa
         try:
             security_limits.validate_payload(body.payload)
         except SecurityError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
-        rules = body.detection_rules or draft["analysis"].get("suggested_detection") or {"rules": {}}
-        detection = evaluate_detection_rules(rules, body.payload, plugin_id=draft["plugin_id"])
-        preview = preview_mapping(
-            payload=body.payload,
-            mappings=draft["mappings"],
-            vendor=draft["vendor"],
-            product=draft["product"],
-            plugin_id=draft["plugin_id"],
-        )
+            raise HTTPException(status_code=400 if isinstance(exc, InvalidPayloadError) else 413, detail=str(exc)) from exc
+        try:
+            rules = draft_detection(draft, body.detection_rules)
+            detection = evaluate_detection_rules(rules, body.payload, plugin_id=draft["plugin_id"])
+        except ContractError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        mapped, warnings = validate_configured_sample(body.payload, draft["preview"]["draft_mapping_config"])
         return {
             "detection": detection,
-            "normalized_preview": preview["normalized_preview"],
-            "validation": preview["validation"],
+            "normalized_preview": mapped,
+            "validation": {"ready_for_plugin_review": not warnings, "warnings": warnings},
         }
 
     @app.post("/api/v1/onboarding/drafts/{draft_id}/register")
     def register_onboarding_draft(draft_id: str, body: DraftRegisterRequest) -> dict[str, object]:
-        draft = store.get_onboarding_draft(draft_id)
-        if not draft:
-            raise HTTPException(status_code=404, detail="draft not found")
-        if draft["status"] == "REGISTERED":
-            raise HTTPException(status_code=409, detail="draft already registered")
-        plugin_id = draft["plugin_id"]
-        if plugin_id in registry._all_plugins:
-            raise HTTPException(status_code=409, detail=f"a parser with id {plugin_id!r} already exists")
-
-        detection = body.detection_rules or draft["analysis"].get("suggested_detection") or {"rules": {}}
-        mapping_config = draft["preview"].get("draft_mapping_config") or {}
-        manifest = {
-            "id": plugin_id,
-            "version": "1.0.0",
-            "vendor": draft["vendor"],
-            "product": draft["product"],
-            "format": draft["analysis"].get("format_hint", "text"),
-            "enabled": True,
-            "parser": {"file": "parser.py", "function": "parse"},
-            "detection": "detection.yaml",
-            "mappings": "mappings.yaml",
-        }
-        fixtures = body.fixtures or [draft["payload"]]
-        try:
-            registry.write_plugin(
-                plugin_id,
-                manifest=manifest,
-                detection=detection,
-                mappings=mapping_config,
-                fixtures=fixtures,
-            )
-            registry.reload()
-        except ContractError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        store.update_onboarding_draft_status(draft_id, "REGISTERED")
-        store.record_audit(
-            actor="local_operator",
-            action="PARSER_REGISTERED",
-            object_type="plugin",
-            object_id=plugin_id,
-            details={"draft_id": draft_id, "source": "onboarding_draft"},
-        )
-        return registry.plugin_summary(plugin_id)
+        with registry.lock:
+            draft = store.get_onboarding_draft(draft_id)
+            if not draft:
+                raise HTTPException(status_code=404, detail="draft not found")
+            if draft["status"] == "REGISTERED":
+                raise HTTPException(status_code=409, detail="draft already registered")
+            plugin_id = draft["plugin_id"]
+            if plugin_id in registry._all_plugins:
+                raise HTTPException(status_code=409, detail=f"a parser with id {plugin_id!r} already exists")
+            if not draft["preview"]["validation"]["ready_for_plugin_review"]:
+                raise HTTPException(status_code=400, detail="draft mapping needs correction before registration")
+            mapping_config = draft["preview"]["draft_mapping_config"]
+            mapping_config["mapping_version"] = "1.0.0"
+            manifest = {
+                "id": plugin_id, "version": "1.0.0", "vendor": draft["vendor"],
+                "product": draft["product"], "format": draft["analysis"].get("format_hint", "text"),
+                "enabled": True, "parser": {"file": "parser.py", "function": "parse"},
+                "detection": "detection.yaml", "mappings": "mappings.yaml",
+            }
+            fixtures = [draft["payload"], *(body.fixtures or [])]
+            fixtures = list(dict.fromkeys(fixtures))
+            try:
+                security_limits.validate_batch(fixtures)
+            except SecurityError as exc:
+                raise HTTPException(status_code=400 if isinstance(exc, InvalidPayloadError) else 413, detail=str(exc)) from exc
+            try:
+                detection = draft_detection(draft, body.detection_rules)
+                for index, fixture in enumerate(fixtures, 1):
+                    verdict = evaluate_detection_rules(detection, fixture, plugin_id=plugin_id)
+                    if not verdict["matched"]:
+                        raise ContractError(f"fixture {index} does not satisfy detection rules")
+                    _, warnings = validate_configured_sample(fixture, mapping_config)
+                    if warnings:
+                        raise ContractError(f"fixture {index} does not satisfy mapping: {'; '.join(warnings)}")
+                registry.write_plugin(plugin_id, manifest=manifest, detection=detection,
+                                      mappings=mapping_config, fixtures=fixtures)
+            except ContractError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            store.update_onboarding_draft_status(draft_id, "REGISTERED")
+            store.record_audit(actor="local_operator", action="PARSER_REGISTERED", object_type="plugin",
+                               object_id=plugin_id, details={"draft_id": draft_id, "source": "onboarding_draft"})
+            return registry.plugin_summary(plugin_id)
 
     return app
 

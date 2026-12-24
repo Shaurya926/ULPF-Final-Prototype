@@ -117,8 +117,13 @@ def test_unknown_onboarding_analysis_preview_and_draft(tmp_path: Path):
     assert preview["normalized_preview"]["source"]["ip"] == "10.9.9.9"
     assert preview["normalized_preview"]["destination"]["ip"] == "192.0.2.10"
     assert preview["validation"]["note"].startswith("Preview only")
-    assert preview["validation"]["ready_for_plugin_review"] is False
-    assert any("ALLOW/DENY" in warning for warning in preview["validation"]["warnings"])
+    # The fixture uses decision="accept", a supported ALLOW alias.
+    assert preview["validation"]["ready_for_plugin_review"] is True
+    assert preview["normalized_preview"]["event"]["action"] == "ALLOW"
+    invalid_body = {**body, "payload": payload.replace('decision="accept"', 'decision="observe"')}
+    invalid = client.post("/api/v1/onboarding/preview", json=invalid_body).json()
+    assert invalid["validation"]["ready_for_plugin_review"] is False
+    assert any("ALLOW/DENY" in warning for warning in invalid["validation"]["warnings"])
 
     saved = client.post("/api/v1/onboarding/drafts", json=body).json()
     assert saved["status"] == "DRAFT_REVIEW_REQUIRED"

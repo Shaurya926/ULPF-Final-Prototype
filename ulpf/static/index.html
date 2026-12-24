@@ -162,12 +162,12 @@
         <article class="panel filters-panel">
           <div class="panel-head"><div><p class="eyebrow">CROSS-VENDOR SEARCH</p><h3>Unified Event Explorer</h3></div><div class="button-row"><a class="button small" href="/api/v1/export/ndjson">Export NDJSON</a><button id="clear-filters" class="button ghost">Clear filters</button></div></div>
           <div class="filters">
-            <input id="f-search" placeholder="Search any normalized field" />
-            <select id="f-action"><option value="">All actions</option><option>ALLOW</option><option>DENY</option></select>
-            <input id="f-vendor" placeholder="Vendor" />
-            <input id="f-source" placeholder="Source IP" />
-            <input id="f-destination" placeholder="Destination IP" />
-            <select id="f-protocol"><option value="">All protocols</option><option>TCP</option><option>UDP</option><option>ICMP</option></select>
+            <input id="f-search" aria-label="Search normalized events" placeholder="Search any normalized field" />
+            <select id="f-action" aria-label="Filter by action"><option value="">All actions</option><option>ALLOW</option><option>DENY</option></select>
+            <input id="f-vendor" aria-label="Filter by vendor" placeholder="Vendor" />
+            <input id="f-source" aria-label="Filter by source IP" placeholder="Source IP" />
+            <input id="f-destination" aria-label="Filter by destination IP" placeholder="Destination IP" />
+            <select id="f-protocol" aria-label="Filter by protocol"><option value="">All protocols</option><option>TCP</option><option>UDP</option><option>ICMP</option><option>ICMPV6</option></select>
             <button id="apply-filters" class="button primary">Apply</button>
           </div>
         </article>

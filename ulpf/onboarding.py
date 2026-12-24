@@ -6,7 +6,10 @@ import shlex
 from datetime import datetime, timezone
 from typing import Any
 
+from pydantic import ValidationError
+
 from .errors import MappingError
+from .models import UniversalEvent
 from .mapper import map_event
 from .transforms import normalize_action, normalize_transport
 
@@ -64,7 +67,7 @@ def suggest_detection_rules(payload: str, fields: dict[str, Any], format_hint: s
 def analyze_payload(payload: str) -> dict[str, Any]:
     text = payload.strip()
     if not text:
-        return {"format_hint": "empty", "fields": {}, "structure_notes": ["Payload is empty."]}
+        return {"format_hint": "empty", "fields": {}, "field_count": 0, "suggested_mappings": {}, "suggested_mapping_details": {}, "suggested_detection": {"rules": {}}, "structure_notes": ["Payload is empty."]}
 
     notes: list[str] = []
     fields: dict[str, Any] = {}
@@ -130,6 +133,9 @@ def analyze_payload(payload: str) -> dict[str, Any]:
         if lowered in aliases:
             suggestions[key] = aliases[lowered]
 
+    # Prefer explicitly named timestamp fields over the inferred duplicate.
+    if any(target == "@timestamp" and source != "_detected_timestamp" for source, target in suggestions.items()):
+        suggestions.pop("_detected_timestamp", None)
     suggestion_details = {
         source: {
             "target": target,
@@ -164,7 +170,7 @@ def _normalize_preview_value(target: str, value: Any) -> tuple[Any, str | None]:
             return normalize_action(value), "normalize_action"
         if target == "network.transport":
             return normalize_transport(value), "normalize_transport"
-    except (ValueError, MappingError):
+    except (ValueError, TypeError, OverflowError, MappingError):
         return value, None
     return value, None
 
@@ -191,6 +197,7 @@ def preview_mapping(
         "fields": {},
     }
     warnings: list[str] = []
+    used_targets: set[str] = set()
 
     for source, target in mappings.items():
         target = target.strip()
@@ -199,11 +206,17 @@ def preview_mapping(
         if target not in ALLOWED_TARGETS:
             warnings.append(f"Unsupported target ignored: {target}")
             continue
+        if target in used_targets:
+            warnings.append(f"Duplicate target mapping ignored: {target}")
+            continue
+        used_targets.add(target)
         if source not in parsed:
             warnings.append(f"Source field is not present: {source}")
             continue
         value, transform_or_cast = _normalize_preview_value(target, parsed[source])
         rule: dict[str, Any] = {"target": target}
+        if target in {"@timestamp", "event.action"}:
+            rule["required"] = True
         if transform_or_cast == "integer":
             rule["cast"] = "integer"
         elif transform_or_cast:
@@ -211,6 +224,7 @@ def preview_mapping(
         mapping_config["fields"][source] = rule
 
     mapped, trace = map_event(parsed, mapping_config)
+    warnings.extend(validate_preview_fields(mapped))
 
     # Preview intentionally does not create a UniversalEvent because onboarding may be incomplete.
     # Add a timestamp fallback solely as a preview warning, not invented normalized data.
@@ -251,3 +265,33 @@ def preview_mapping(
         "validation": validation,
         "draft_mapping_config": mapping_config,
     }
+
+
+def validate_preview_fields(mapped: dict[str, Any]) -> list[str]:
+    """Validate the actual universal model without showing fabricated metadata."""
+    try:
+        UniversalEvent.model_validate({
+            **mapped,
+            "event_id": "evt_preview",
+            "raw": {"event_id": "raw_preview", "payload": "", "sha256": "0" * 64},
+            "provenance": {"parser_id": "preview", "parser_version": "draft", "mapping_version": "draft",
+                           "detection_confidence": 1.0, "detection_evidence": []},
+        })
+    except ValidationError as exc:
+        return [f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in exc.errors(include_url=False)]
+    return []
+
+
+def validate_configured_sample(payload: str, config: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Check the exact saved mapping config used by the real parser, not a new inferred config."""
+    try:
+        mapped, _ = map_event(analyze_payload(payload)["fields"], config)
+    except (MappingError, ValueError, TypeError, OverflowError) as exc:
+        return {}, [str(exc)]
+    warnings = validate_preview_fields(mapped)
+    if mapped.get("event", {}).get("action") not in {"ALLOW", "DENY"}:
+        warnings.append("event.action must be ALLOW/DENY")
+    transport = mapped.get("network", {}).get("transport")
+    if transport is not None and transport not in {"TCP", "UDP", "ICMP", "ICMPV6"}:
+        warnings.append("network.transport is invalid")
+    return mapped, warnings

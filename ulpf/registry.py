@@ -2,6 +2,11 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import math
+import shutil
+import tempfile
+from threading import RLock
+from functools import wraps
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -125,12 +130,22 @@ def parse(payload: str) -> dict[str, object]:
     return fields
 '''
 
+def _locked(method):
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        with self.lock:
+            return method(self, *args, **kwargs)
+    return guarded
+
+
 def _rule_values(value: Any) -> list[str]:
     if value is None:
         return []
     if isinstance(value, str):
-        return [value]
-    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        value = [value]
+    if isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value):
+        if len(value) > 100 or any(len(item) > 1000 for item in value):
+            raise ContractError("detection rule values exceed limits")
         return value
     raise ContractError("detection rule values must be strings or lists of strings")
 
@@ -141,11 +156,28 @@ def evaluate_detection_rules(detection: dict[str, Any], payload: str, plugin_id:
     against another log" step, which has no Plugin object yet — only a
     candidate rules dict a human is still editing."""
     rules = detection.get("rules", {}) if isinstance(detection, dict) else {}
+    try:
+        confidence = float(detection.get("confidence", 1.0))
+    except (AttributeError, ValueError, TypeError) as exc:
+        raise ContractError("detection confidence must be between 0 and 1") from exc
+    if not math.isfinite(confidence) or not 0 <= confidence <= 1:
+        raise ContractError("detection confidence must be between 0 and 1")
     if not isinstance(rules, dict):
         raise ContractError("detection.rules must be an object")
 
+    allowed = {"all_contains", "any_contains", "none_contains", "all_regex", "any_regex", "regex"}
+    if set(rules) - allowed:
+        raise ContractError("unknown detection rule key")
     evidence: list[str] = []
     failures: list[str] = []
+    if not any(_rule_values(rules.get(k)) for k in allowed - {"none_contains"}):
+        failures.append("at least one positive detection marker is required")
+
+    def matches(pattern):
+        try:
+            return re.search(pattern, payload)
+        except re.error as exc:
+            raise ContractError("invalid detection regex") from exc
 
     all_contains = _rule_values(rules.get("all_contains"))
     for marker in all_contains:
@@ -171,14 +203,14 @@ def evaluate_detection_rules(detection: dict[str, Any], payload: str, plugin_id:
 
     all_regex = _rule_values(rules.get("all_regex")) + _rule_values(rules.get("regex"))
     for pattern in all_regex:
-        if re.search(pattern, payload):
+        if matches(pattern):
             evidence.append(f"regex:{pattern}")
         else:
             failures.append(f"required regex did not match:{pattern}")
 
     any_regex = _rule_values(rules.get("any_regex"))
     if any_regex:
-        hits = [pattern for pattern in any_regex if re.search(pattern, payload)]
+        hits = [pattern for pattern in any_regex if matches(pattern)]
         if hits:
             evidence.extend(f"regex_any:{pattern}" for pattern in hits)
         else:
@@ -187,7 +219,7 @@ def evaluate_detection_rules(detection: dict[str, Any], payload: str, plugin_id:
     return {
         "plugin_id": plugin_id,
         "matched": not failures,
-        "confidence": float(detection.get("confidence", 1.0)) if isinstance(detection, dict) else 1.0,
+        "confidence": confidence,
         "evidence": evidence,
         "failures": failures,
     }
@@ -208,6 +240,7 @@ class Plugin:
 
 class PluginRegistry:
     def __init__(self, root: str | Path):
+        self.lock = RLock()
         self.root = Path(root)
         self.security_limits = SecurityLimits.from_env()
         self.plugins: dict[str, Plugin] = {}
@@ -230,7 +263,8 @@ class PluginRegistry:
         if spec is None or spec.loader is None:
             raise ContractError(f"cannot load parser module {path}")
         module: ModuleType = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        source = path.read_bytes()
+        exec(compile(source, str(path), "exec"), module.__dict__)
         function = getattr(module, function_name, None)
         if not callable(function):
             raise ContractError(f"parser function {function_name!r} not found in {path}")
@@ -275,14 +309,14 @@ class PluginRegistry:
             errors.append("at least one fixture .log is required")
         return errors
 
+    @_locked
     def reload(self) -> None:
         previous = dict(self._runtime_enabled)
-        self.plugins.clear()
-        self._all_plugins.clear()
-        self._runtime_enabled.clear()
-        if not self.root.exists():
-            return
-        for plugin_root in sorted(p for p in self.root.iterdir() if p.is_dir()):
+        active: dict[str, Plugin] = {}
+        all_plugins: dict[str, Plugin] = {}
+        runtime: dict[str, bool] = {}
+        directories = sorted(p for p in self.root.iterdir() if p.is_dir()) if self.root.exists() else []
+        for plugin_root in directories:
             errors = self.validate_plugin_dir(plugin_root)
             if errors:
                 raise ContractError(f"invalid plugin {plugin_root.name}: {'; '.join(errors)}")
@@ -291,18 +325,23 @@ class PluginRegistry:
             mappings_path = safe_plugin_child(plugin_root, manifest["mappings"], max_bytes=self.security_limits.max_plugin_file_bytes)
             detection = self._load_yaml(detection_path)
             mappings = self._load_yaml(mappings_path)
+            evaluate_detection_rules(detection, "", plugin_id=manifest["id"])
             parser_config = manifest["parser"]
             parser_path = safe_plugin_child(plugin_root, parser_config["file"], max_bytes=self.security_limits.max_plugin_file_bytes)
             parser = self._load_parser(parser_path, parser_config["function"])
             plugin = Plugin(plugin_root, manifest, detection, mappings, parser)
-            if plugin.id in self._all_plugins:
+            if plugin.id in all_plugins:
                 raise ContractError(f"duplicate plugin id: {plugin.id}")
-            self._all_plugins[plugin.id] = plugin
+            all_plugins[plugin.id] = plugin
             enabled = previous.get(plugin.id, bool(manifest.get("enabled", True)))
-            self._runtime_enabled[plugin.id] = enabled
+            runtime[plugin.id] = enabled
             if enabled:
-                self.plugins[plugin.id] = plugin
+                active[plugin.id] = plugin
+        self._all_plugins = all_plugins
+        self._runtime_enabled = runtime
+        self.plugins = active
 
+    @_locked
     def set_enabled(self, plugin_id: str, enabled: bool) -> dict[str, Any]:
         if plugin_id not in self._all_plugins:
             raise ContractError(f"plugin not found: {plugin_id}")
@@ -313,6 +352,7 @@ class PluginRegistry:
             self.plugins.pop(plugin_id, None)
         return self.plugin_summary(plugin_id)
 
+    @_locked
     def plugin_summary(self, plugin_id: str) -> dict[str, Any]:
         p = self._all_plugins[plugin_id]
         rules = p.detection.get("rules", {}) if isinstance(p.detection, dict) else {}
@@ -354,9 +394,11 @@ class PluginRegistry:
             "state_scope": "runtime",
         }
 
+    @_locked
     def list_plugins(self) -> list[dict[str, Any]]:
         return [self.plugin_summary(plugin_id) for plugin_id in sorted(self._all_plugins)]
 
+    @_locked
     def resolve(self, plugin_id: str) -> Plugin:
         if plugin_id not in self.plugins:
             raise ContractError(f"plugin not found or disabled: {plugin_id}")
@@ -372,6 +414,7 @@ class PluginRegistry:
             failures=result["failures"],
         )
 
+    @_locked
     def write_plugin(
         self,
         plugin_id: str,
@@ -384,6 +427,8 @@ class PluginRegistry:
         """Materialize an onboarding draft as a real plugin directory — the
         same manifest/detection/mappings/parser/fixtures shape as every
         hand-written adapter in plugins/. Does not touch core code."""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", plugin_id):
+            raise ContractError("invalid plugin id")
         plugin_dir = self.root / plugin_id
         if plugin_dir.exists():
             raise ContractError(f"a parser directory already exists for id: {plugin_id}")
@@ -391,17 +436,35 @@ class PluginRegistry:
         if not clean_fixtures:
             raise ContractError("at least one fixture log is required to register a parser")
 
-        plugin_dir.mkdir(parents=True)
-        (plugin_dir / "manifest.yaml").write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
-        (plugin_dir / "detection.yaml").write_text(yaml.safe_dump(detection, sort_keys=False), encoding="utf-8")
-        (plugin_dir / "mappings.yaml").write_text(yaml.safe_dump(mappings, sort_keys=False), encoding="utf-8")
-        (plugin_dir / "parser.py").write_text(GENERIC_PARSER_SOURCE, encoding="utf-8")
-        fixtures_dir = plugin_dir / "fixtures"
-        fixtures_dir.mkdir()
-        for index, sample in enumerate(clean_fixtures, start=1):
-            (fixtures_dir / f"sample_{index}.log").write_text(sample.rstrip("\n") + "\n", encoding="utf-8")
+        self.root.mkdir(parents=True, exist_ok=True)
+        try:
+            with tempfile.TemporaryDirectory(prefix=".ulpf-stage-", dir=self.root.parent) as staging:
+                staged = Path(staging) / plugin_id
+                staged.mkdir()
+                for filename, config in (("manifest.yaml", manifest), ("detection.yaml", detection), ("mappings.yaml", mappings)):
+                    data = yaml.safe_dump(config, sort_keys=False)
+                    if len(data.encode("utf-8")) > self.security_limits.max_plugin_file_bytes:
+                        raise ContractError(f"plugin configuration too large: {filename}")
+                    (staged / filename).write_text(data, encoding="utf-8")
+                (staged / "parser.py").write_text(GENERIC_PARSER_SOURCE, encoding="utf-8")
+                fixtures_dir = staged / "fixtures"
+                fixtures_dir.mkdir()
+                for index, sample in enumerate(clean_fixtures, start=1):
+                    (fixtures_dir / f"sample_{index}.log").write_text(sample, encoding="utf-8")
+                errors = self.validate_plugin_dir(staged)
+                if errors:
+                    raise ContractError("; ".join(errors))
+                staged.rename(plugin_dir)
+            try:
+                self.reload()
+            except Exception:
+                shutil.rmtree(plugin_dir)
+                raise
+        except OSError as exc:
+            raise ContractError("registration requires a writable local plugin directory") from exc
         return plugin_dir
 
+    @_locked
     def detect_with_report(self, payload: str) -> tuple[DetectionResult | None, list[DetectionAttempt]]:
         attempts = [self._evaluate_detection(plugin, payload) for plugin in self.plugins.values()]
         matches = [attempt for attempt in attempts if attempt.matched]
@@ -464,6 +527,7 @@ class PluginRegistry:
                 dest_file = dest_fixtures / log_file.name
                 dest_file.write_text(log_file.read_text(encoding="utf-8"), encoding="utf-8")
 
+    @_locked
     def list_versions(self, plugin_id: str) -> dict[str, Any]:
         """List all versions of a plugin, sorted numerically descending."""
         plugin = self._all_plugins.get(plugin_id)
@@ -497,6 +561,7 @@ class PluginRegistry:
             "versions": version_list,
         }
 
+    @_locked
     def ensure_version_snapshot(self, plugin_id: str) -> None:
         """Create an immutable snapshot of the current version if not already present."""
         plugin = self._all_plugins.get(plugin_id)
@@ -514,6 +579,7 @@ class PluginRegistry:
                     f"version management requires a writable local plugin directory: {exc}"
                 ) from exc
 
+    @_locked
     def create_version(
         self,
         plugin_id: str,
@@ -558,6 +624,8 @@ class PluginRegistry:
             manifest_path = plugin.root / "manifest.yaml"
             manifest = self._load_yaml(manifest_path)
             manifest["version"] = new_version
+            manifest["release_notes"] = release_notes
+            (version_snapshot_dir / "manifest.yaml").write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
             manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
             
             self.reload()
@@ -574,6 +642,7 @@ class PluginRegistry:
             "release_notes": release_notes,
         }
 
+    @_locked
     def activate_version(self, plugin_id: str, version: str) -> dict[str, Any]:
         """Activate a specific version of a plugin."""
         parsed = self._parse_version(version)
@@ -610,6 +679,7 @@ class PluginRegistry:
             "after": version,
         }
 
+    @_locked
     def rollback_version(self, plugin_id: str, version: str) -> dict[str, Any]:
         """Rollback to a specific version (uses activate_version internally)."""
         plugin = self._all_plugins.get(plugin_id)
@@ -621,6 +691,7 @@ class PluginRegistry:
         result["rollback"] = True
         return result
 
+    @_locked
     def get_version_details(self, plugin_id: str, version: str) -> dict[str, Any]:
         """Get metadata about a specific version."""
         plugin = self._all_plugins.get(plugin_id)
@@ -646,4 +717,5 @@ class PluginRegistry:
             "vendor": manifest.get("vendor"),
             "product": manifest.get("product"),
             "format": manifest.get("format"),
+            "release_notes": manifest.get("release_notes", ""),
         }
